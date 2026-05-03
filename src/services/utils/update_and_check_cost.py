@@ -5,13 +5,42 @@ from datetime import datetime
 
 from src.configs.constant import limit_types, redis_keys
 
-from ..cache_service import delete_in_cache, find_in_cache, store_in_cache, verify_ttl
+from ..cache_service import acquire_lock, delete_in_cache, find_in_cache, release_lock, store_in_cache, verify_ttl
 from .apiservice import fetch
 from .limit_ttl_utils import calculate_limit_ttl
 
 _THRESHOLD_WEBHOOK_URL = "https://flow.sokt.io/func/scri87toel4G"
+_THRESHOLD_80_FLAG = 1
+_THRESHOLD_100_FLAG = 2
 
 logger = logging.getLogger(__name__)
+
+
+def _get_limit_value(limit, limit_type):
+    try:
+        return float(((limit or {}).get(limit_type, {}) or {}).get("limit", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _get_threshold_events(limit_value, usage_value, current_state):
+    threshold_state = current_state if isinstance(current_state, int) else 0
+    threshold_events = []
+
+    if limit_value <= 0:
+        return threshold_state, threshold_events, 0.0
+
+    usage_percent = (usage_value / limit_value) * 100
+
+    if usage_percent >= 80 and not (threshold_state & _THRESHOLD_80_FLAG):
+        threshold_state = threshold_state | _THRESHOLD_80_FLAG
+        threshold_events.append(80)
+
+    if usage_percent >= 100 and not (threshold_state & _THRESHOLD_100_FLAG):
+        threshold_state = threshold_state | _THRESHOLD_100_FLAG
+        threshold_events.append(100)
+
+    return threshold_state, threshold_events, usage_percent
 
 
 def _format_number(value):
@@ -90,6 +119,7 @@ async def _check_limit(limit_type, data, version_id):
             if cached_data:
                 currentusagedata = json.loads(cached_data)
                 usage_value = float(currentusagedata.get("usage_value", 0))
+                threshold_state = currentusagedata.get("threshold_state", 0)
 
                 # Add version_id to versions array if not already present
                 versions = currentusagedata.get("versions", [])
@@ -108,9 +138,22 @@ async def _check_limit(limit_type, data, version_id):
 
                 # Different data structure based on limit_type
                 if limit_type == "bridge":
-                    updated_data = {"usage_value": usage_value, "versions": versions, "reset_period": reset_period, "setup_date": setup_date}
+                    updated_data = {
+                        "usage_value": usage_value,
+                        "versions": versions,
+                        "reset_period": reset_period,
+                        "setup_date": setup_date,
+                        "threshold_state": threshold_state,
+                    }
                 else:
-                    updated_data = {"usage_value": usage_value, "versions": versions, "bridges": bridges, "reset_period": reset_period, "setup_date": setup_date}
+                    updated_data = {
+                        "usage_value": usage_value,
+                        "versions": versions,
+                        "bridges": bridges,
+                        "reset_period": reset_period,
+                        "setup_date": setup_date,
+                        "threshold_state": threshold_state,
+                    }
 
                 await store_in_cache(cache_key, updated_data, ttl=ttl)
             else:
@@ -135,9 +178,22 @@ async def _check_limit(limit_type, data, version_id):
 
                 # Store in Redis with new data structure based on limit_type
                 if limit_type == "bridge":
-                    usage_data = {"usage_value": usage_value, "versions": [version_id], "reset_period": reset_period, "setup_date": setup_date}
+                    usage_data = {
+                        "usage_value": usage_value,
+                        "versions": [version_id],
+                        "reset_period": reset_period,
+                        "setup_date": setup_date,
+                        "threshold_state": 0,
+                    }
                 else:
-                    usage_data = {"usage_value": usage_value, "versions": [version_id], "bridges": [bridge_id], "reset_period": reset_period, "setup_date": setup_date}
+                    usage_data = {
+                        "usage_value": usage_value,
+                        "versions": [version_id],
+                        "bridges": [bridge_id],
+                        "reset_period": reset_period,
+                        "setup_date": setup_date,
+                        "threshold_state": 0,
+                    }
                 await store_in_cache(cache_key, usage_data, ttl=ttl)
 
         except Exception:
@@ -237,7 +293,13 @@ async def purge_related_bridge_caches(bridge_id: str, bridge_usage: int = -1, or
 
 
 async def update_usage_cost_in_cache(cache_key, cost_increment, limit_type, limit):
+    lock_key = f"usage_threshold_{cache_key}"
+    lock_acquired = False
     try:
+        lock_acquired = await acquire_lock(lock_key, ttl=10)
+        if not lock_acquired:
+            logger.warning(f"Could not acquire lock for key {cache_key}; proceeding without lock")
+
         cache_data = await find_in_cache(cache_key)
         # Always pull authoritative setup_date/reset_period from limit config
         limit_info = (limit or {}).get(limit_type, {})
@@ -250,6 +312,10 @@ async def update_usage_cost_in_cache(cache_key, cost_increment, limit_type, limi
                 usage_value = float(currentusagedata.get("usage_value", 0)) if currentusagedata else 0.0
             except (json.JSONDecodeError, TypeError, ValueError):
                 usage_value = 0.0
+            try:
+                threshold_state = int(currentusagedata.get("threshold_state", 0)) if currentusagedata else 0
+            except (TypeError, ValueError):
+                threshold_state = 0
             # Key exists — use its current remaining TTL as-is, no recalculation
             ttl = await verify_ttl(cache_key)
             reset_period = reset_period_from_config or currentusagedata.get("reset_period") or "monthly"
@@ -257,12 +323,18 @@ async def update_usage_cost_in_cache(cache_key, cost_increment, limit_type, limi
         else:
             currentusagedata = {}
             usage_value = 0.0
+            threshold_state = 0
             # Key is new — calculate TTL from limit metadata
             reset_period = reset_period_from_config or "monthly"
             setup_date = setup_date_from_config
             ttl = calculate_limit_ttl(reset_period, setup_date)
 
+        if not isinstance(ttl, int) or ttl <= 0:
+            ttl = calculate_limit_ttl(reset_period, setup_date)
+
         new_usage = usage_value + cost_increment
+        limit_value = _get_limit_value(limit, limit_type)
+        threshold_state, threshold_events, usage_percent = _get_threshold_events(limit_value, new_usage, threshold_state)
 
         if limit_type == "bridge":
             updated_data = {
@@ -270,6 +342,7 @@ async def update_usage_cost_in_cache(cache_key, cost_increment, limit_type, limi
                 "versions": currentusagedata.get("versions", []) if currentusagedata else [],
                 "reset_period": reset_period,
                 "setup_date": setup_date,
+                "threshold_state": threshold_state,
             }
         else:
             updated_data = {
@@ -278,12 +351,21 @@ async def update_usage_cost_in_cache(cache_key, cost_increment, limit_type, limi
                 "bridges": currentusagedata.get("bridges", []) if currentusagedata else [],
                 "reset_period": reset_period,
                 "setup_date": setup_date,
+                "threshold_state": threshold_state,
             }
         await store_in_cache(cache_key, updated_data, ttl=ttl)
-        return updated_data
+        return {
+            "usage_data": updated_data,
+            "threshold_events": threshold_events,
+            "usage_percent": usage_percent,
+            "limit_value": limit_value,
+        }
 
     except Exception as e:
         logger.error(f"Error updating usage cost for key {cache_key}: {str(e)}")
+    finally:
+        if lock_acquired:
+            await release_lock(lock_key)
     return None
 
 
@@ -303,6 +385,29 @@ async def _notify_cost_update(parsed_data, redis_usage=None):
         logger.warning(f"Failed to send cost update notification: {e}")
 
 
+async def _notify_limit_threshold(parsed_data, limit_type, threshold_percent, threshold_data):
+    """Fire webhook when threshold is crossed (only once per threshold per reset cycle)."""
+    try:
+        usage_data = (threshold_data or {}).get("usage_data") or {}
+        payload = {
+            "org_id": parsed_data.get("org_id"),
+            "org_name": parsed_data.get("org_name"),
+            "user_id": parsed_data.get("user_id"),
+            "name": parsed_data.get("name"),
+            "service": parsed_data.get("service"),
+            "bridge_id": parsed_data.get("bridge_id"),
+            "folder_id": parsed_data.get("folder_id"),
+            "limit_type": limit_type,
+            "threshold_percent": threshold_percent,
+            "current_usage": usage_data.get("usage_value"),
+            "usage_percent": threshold_data.get("usage_percent"),
+            "limit_value": threshold_data.get("limit_value"),
+        }
+        await fetch(_THRESHOLD_WEBHOOK_URL, method="POST", headers={}, json_body=payload)
+    except Exception as e:
+        logger.warning(f"Failed to send limit threshold notification: {e}")
+
+
 async def update_cost(parsed_data):
     try:
         service = parsed_data.get("service")
@@ -312,33 +417,31 @@ async def update_cost(parsed_data):
         bridge_id = parsed_data.get("bridge_id")
         folder_id = parsed_data.get("folder_id")
         expected_cost = parsed_data.get("tokens", {}).get("total_cost", 0)
-        redis_usage = {}
+        threshold_alerts = []
 
         # Update bridge usage
         if bridge_id and expected_cost:
             bridge_data = await update_usage_cost_in_cache(f"{redis_keys['bridgeusedcost_']}{bridge_id}", expected_cost, "bridge",limit)
             if bridge_data is not None:
-                redis_usage["bridge"] = bridge_data
+                for threshold_percent in bridge_data.get("threshold_events", []):
+                    threshold_alerts.append(("bridge", threshold_percent, bridge_data))
 
         # Update folder usage
         if folder_id and expected_cost:
-            folder_data = await update_usage_cost_in_cache(f"{redis_keys['folderusedcost_']}{folder_id}", expected_cost, "folder",limit)
+            folder_data = await update_usage_cost_in_cache(f"{redis_keys['folderusedcost_']}{folder_id}", expected_cost, "folder", limit)
             if folder_data is not None:
-                redis_usage["folder"] = folder_data
+                for threshold_percent in folder_data.get("threshold_events", []):
+                    threshold_alerts.append(("folder", threshold_percent, folder_data))
 
         # Update API key usage
         if apikey_id and expected_cost:
             api_data = await update_usage_cost_in_cache(f"{redis_keys['apikeyusedcost_']}{apikey_id}", expected_cost, "apikey",limit)
             if api_data is not None:
-                redis_usage["apikey"] = api_data
+                for threshold_percent in api_data.get("threshold_events", []):
+                    threshold_alerts.append(("apikey", threshold_percent, api_data))
 
-        limit_data = limit or {}
-        has_any_limit = any(
-            ((limit_data.get(lt) or {}).get("limit") or 0) > 0
-            for lt in ("bridge", "folder", "apikey")
-        )
-        if expected_cost and has_any_limit:
-            await _notify_cost_update(parsed_data, redis_usage)
+        for limit_type, threshold_percent, threshold_data in threshold_alerts:
+            await _notify_limit_threshold(parsed_data, limit_type, threshold_percent, threshold_data)
 
     except Exception as e:
         logger.error(f"Error updating cost usage cache: {str(e)}")
